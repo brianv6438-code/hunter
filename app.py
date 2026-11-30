@@ -1,889 +1,941 @@
-import streamlit as st
-import pandas as pd
-import numpy as np
-import sqlite3
 import os
-import math
-import json
-import pickle
-import hashlib
-from pathlib import Path
-from datetime import date, timedelta, datetime, timezone
+import sqlite3
+from datetime import datetime, timedelta
+import numpy as np
+import pandas as pd
 import requests
+import streamlit as st
+from scipy.stats import poisson
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import accuracy_score, log_loss
 
-ROOT = Path(__file__).parent
-DB = ROOT / "hunter.db"
-MODEL_DIR = ROOT / "models"
-MODEL_DIR.mkdir(exist_ok=True)
-CACHE_DIR = ROOT / "api_cache"
-CACHE_DIR.mkdir(exist_ok=True)
-BASE = "https://v3.football.api-sports.io"
-
-st.set_page_config(page_title="ОХОТНИК ЗА ПРОГНОЗАМИ", page_icon="🐺", layout="wide")
+# =====================================================================
+# 1. КОНФИГУРАЦИЯ СТРАНИЦЫ И СТИЛИ
+# =====================================================================
+st.set_page_config(
+    page_title="Охотник за прогнозами",
+    page_icon="⚽",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
 
 st.markdown(
     """
-<style>
-.stApp {background:radial-gradient(circle at 85% 0%,#19304a 0%,#0b1220 48%,#080d17 100%);}
-[data-testid="stSidebar"]{background:linear-gradient(180deg,#13233a,#0b1220);border-right:1px solid #2b405d;}
-.block-container{padding-top:2rem;max-width:1500px;}
-h1,h2,h3{letter-spacing:-.025em;}
-div.stButton>button,div.stDownloadButton>button{min-height:3.2rem;padding:.6rem 1.2rem;border-radius:12px;font-weight:750;border:1px solid #3b82f6;}
-div.stButton>button[kind="primary"]{background:linear-gradient(100deg,#16a34a,#0d9488);border:0;color:white;}
-div.stButton>button:hover,div.stDownloadButton>button:hover{transform:translateY(-1px);border-color:#22c55e;}
-div[data-testid="stMetric"]{background:linear-gradient(145deg,#14243a,#101a2b);border:1px solid #293b55;padding:1rem;border-radius:16px;}
-div[data-testid="stAlert"]{border-radius:14px;}
-div[data-testid="stDataFrame"]{border:1px solid #293b55;border-radius:12px;overflow:hidden;}
-</style>
-""",
+    <style>
+    .stButton > button {
+        width: 100%;
+        height: 3.3em;
+        font-size: 16px;
+        font-weight: 600;
+        border-radius: 10px;
+        border: 1px solid #2e3b4e;
+        transition: all 0.2s ease-in-out;
+    }
+    .stButton > button:hover {
+        border-color: #00c853;
+        color: #00c853;
+    }
+    .metric-card {
+        background-color: #161b22;
+        padding: 14px 18px;
+        border-radius: 10px;
+        border: 1px solid #30363d;
+        margin-bottom: 10px;
+    }
+    .high-prob {
+        background-color: #14532d;
+        color: #bbf7d0;
+        padding: 3px 8px;
+        border-radius: 6px;
+        font-weight: 700;
+    }
+    </style>
+    """,
     unsafe_allow_html=True,
 )
 
+API_BASE_URL = "https://v3.football.api-sports.io"
+DB_PATH = "hunter_predictions.db"
 
-def db():
-    conn = sqlite3.connect(DB, timeout=30)
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
+POPULAR_LEAGUES = [
+    {"id": 39, "name": "🏴󠁧󠁢󠁥󠁮󠁧󠁿 Англия • АПЛ", "country": "England"},
+    {"id": 140, "name": "🇪🇸 Испания • Ла Лига", "country": "Spain"},
+    {"id": 78, "name": "🇩🇪 Германия • Бундеслига", "country": "Germany"},
+    {"id": 135, "name": "🇮🇹 Италия • Серия А", "country": "Italy"},
+    {"id": 61, "name": "🇫🇷 Франция • Лига 1", "country": "France"},
+    {"id": 94, "name": "🇵🇹 Португалия • Примейра", "country": "Portugal"},
+    {"id": 88, "name": "🇳🇱 Нидерланды • Эредивизи", "country": "Netherlands"},
+    {"id": 2, "name": "🏆 Лига чемпионов УЕФА", "country": "World"},
+    {"id": 3, "name": "🌍 Лига Европы УЕФА", "country": "World"},
+    {"id": 71, "name": "🇧🇷 Бразилия • Серия А", "country": "Brazil"},
+    {"id": 253, "name": "🇺🇸 США • MLS", "country": "USA"},
+]
 
 
+# =====================================================================
+# 2. ЛОКАЛЬНАЯ БАЗА ДАННЫХ (ЖУРНАЛ ПРОГНОЗОВ)
+# =====================================================================
 def init_db():
-    with db() as c:
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS predictions(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT,
-                fixture_id INTEGER,
-                match_name TEXT,
-                market TEXT,
-                selection TEXT,
-                probability REAL,
-                odds REAL,
-                edge REAL,
-                ev REAL,
-                result TEXT DEFAULT 'Ожидает'
-            )"""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS predictions_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            created_at TEXT,
+            match_date TEXT,
+            league_name TEXT,
+            home_team TEXT,
+            away_team TEXT,
+            market TEXT,
+            pick TEXT,
+            probability REAL
         )
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS api_log(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT,
-                endpoint TEXT,
-                status TEXT,
-                requests_left TEXT
-            )"""
-        )
-        c.execute(
-            """CREATE TABLE IF NOT EXISTS model_runs(
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                created_at TEXT,
-                league INTEGER,
-                season INTEGER,
-                samples INTEGER,
-                accuracy REAL,
-                logloss REAL,
-                model_file TEXT
-            )"""
-        )
+        """
+    )
+    conn.commit()
+    conn.close()
 
 
-init_db()
+def save_prediction_to_db(match_date, league_name, home_team, away_team, market, pick, probability):
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO predictions_log (created_at, match_date, league_name, home_team, away_team, market, pick, probability)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S"),
+            match_date,
+            league_name,
+            home_team,
+            away_team,
+            market,
+            pick,
+            round(float(probability), 2),
+        ),
+    )
+    conn.commit()
+    conn.close()
 
 
-def get_key():
-    p = ROOT / ".env"
-    if p.exists():
-        for line in p.read_text(encoding="utf-8").splitlines():
-            if line.startswith("API_FOOTBALL_KEY="):
-                return line.split("=", 1)[1].strip()
+def load_predictions_from_db() -> pd.DataFrame:
+    conn = sqlite3.connect(DB_PATH)
+    df = pd.read_sql_query("SELECT * FROM predictions_log ORDER BY id DESC LIMIT 300", conn)
+    conn.close()
+    return df
+
+
+# =====================================================================
+# 3. КЛИЕНТ API-FOOTBALL PRO С КЭШИРОВАНИЕМ
+# =====================================================================
+def get_api_key() -> str:
+    if "api_key_input" in st.session_state and st.session_state["api_key_input"].strip():
+        return st.session_state["api_key_input"].strip()
     try:
         if "API_FOOTBALL_KEY" in st.secrets:
             return str(st.secrets["API_FOOTBALL_KEY"]).strip()
     except Exception:
         pass
-    return os.getenv("API_FOOTBALL_KEY", "")
+    return os.getenv("API_FOOTBALL_KEY", "").strip()
 
 
-def api(endpoint, params=None, key=None):
-    if not key:
-        return None, "Нет API-ключа. Добавь его в разделе «Настройки и API»."
-    params = params or {}
-    key_id = hashlib.sha256(key.strip().encode("utf-8")).hexdigest()[:12]
-    identity = endpoint + "|" + json.dumps(params, sort_keys=True, ensure_ascii=False) + "|" + key_id
-    cache_path = CACHE_DIR / (hashlib.sha256(identity.encode("utf-8")).hexdigest() + ".json")
-
-    if endpoint == "/status":
-        ttl = 60
-    elif endpoint in ("/leagues", "/teams/seasons"):
-        ttl = 86400
-    elif endpoint == "/fixtures" and "ids" in params:
-        ttl = 86400
-    elif endpoint == "/fixtures" and "league" in params:
-        ttl = 900
-    elif endpoint == "/fixtures":
-        ttl = 300
-    else:
-        ttl = 3600
-
+@st.cache_data(ttl=900, show_spinner=False)
+def api_get(endpoint: str, params_tuple: tuple, api_key: str) -> dict:
+    if not api_key:
+        return {"errors": {"token": "API-ключ не задан"}, "response": []}
+    headers = {"x-apisports-key": api_key}
+    params = dict(params_tuple)
     try:
-        if cache_path.exists():
-            cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            age = (datetime.now(timezone.utc) - datetime.fromisoformat(cached["saved_at"])).total_seconds()
-            if age <= ttl:
-                cached["data"]["cached"] = True
-                if "left" in cached["data"]:
-                    st.session_state["remaining"] = cached["data"]["left"]
-                return cached["data"], None
+        resp = requests.get(f"{API_BASE_URL}/{endpoint}", headers=headers, params=params, timeout=20)
+        resp.raise_for_status()
+        return resp.json()
+    except Exception as exc:
+        return {"errors": {"network": str(exc)}, "response": []}
 
-        r = requests.get(
-            BASE + endpoint,
-            headers={"x-apisports-key": key.strip()},
-            params=params,
-            timeout=35,
-        )
-        if r.status_code == 401:
-            return None, "401 — ключ неверный или не активирован."
-        if r.status_code == 403:
-            return None, "403 — тариф не разрешает этот запрос."
-        if r.status_code == 429:
-            return None, "429 — дневной лимит запросов исчерпан."
-        r.raise_for_status()
 
-        j = r.json()
-        if j.get("errors"):
-            return None, f"API {endpoint} ответил ошибкой: {j['errors']}"
+def check_api_status(api_key: str) -> dict:
+    data = api_get("status", (), api_key)
+    return data.get("response", {}) if isinstance(data.get("response"), dict) else {}
 
-        left = r.headers.get("x-ratelimit-requests-remaining", "н/д")
-        st.session_state["remaining"] = left
 
-        data = {
-            "items": j.get("response", []),
-            "left": left,
-            "limit": r.headers.get("x-ratelimit-requests-limit", "н/д"),
-            "results": j.get("results", 0),
-            "paging": j.get("paging", {}),
-            "cached": False,
-        }
-        cache_path.write_text(
-            json.dumps({"saved_at": datetime.now(timezone.utc).isoformat(), "data": data}, ensure_ascii=False),
-            encoding="utf-8",
-        )
-        with db() as c:
-            c.execute(
-                "INSERT INTO api_log(created_at,endpoint,status,requests_left) VALUES(?,?,?,?)",
-                (datetime.now(timezone.utc).isoformat(), endpoint, "OK", str(data["left"])),
+def get_current_season_year() -> int:
+    now = datetime.utcnow()
+    return now.year if now.month >= 7 else now.year - 1
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_all_leagues(api_key: str) -> list:
+    data = api_get("leagues", (("current", "true"),), api_key)
+    leagues = []
+    for item in data.get("response", []):
+        lg = item.get("league", {})
+        cnt = item.get("country", {})
+        seasons = item.get("seasons", [])
+        cur_season = next((s["year"] for s in seasons if s.get("current")), get_current_season_year())
+        if lg.get("id") and lg.get("name"):
+            leagues.append(
+                {
+                    "id": int(lg["id"]),
+                    "name": lg["name"],
+                    "country": cnt.get("name", "Мир"),
+                    "season": int(cur_season),
+                    "label": f"{cnt.get('name', 'Мир')} — {lg['name']} (ID: {lg['id']})",
+                }
             )
-        return data, None
-    except requests.RequestException as e:
-        return None, f"Сетевая ошибка: {e}"
-    except (ValueError, KeyError):
-        return None, "API вернул некорректный ответ."
+    return sorted(leagues, key=lambda x: (x["country"], x["name"]))
 
 
-def account_status(key):
-    data, err = api("/status", {}, key)
-    if err:
-        return None, err
-    payload = data["items"] if isinstance(data["items"], dict) else {}
-    return payload, None
-
-
-def poisson_probs(lh, la, maxg=10):
-    def pm(l):
-        vals = [math.exp(-l)]
-        for k in range(1, maxg + 1):
-            vals.append(vals[-1] * l / k)
-        return vals
-
-    ph, pa = pm(lh), pm(la)
-    p = {
-        "Победа хозяев": 0.0,
-        "Ничья": 0.0,
-        "Победа гостей": 0.0,
-        "ТБ 1.5": 0.0,
-        "ТБ 2.5": 0.0,
-        "ТБ 3.5": 0.0,
-        "Обе забьют — да": 0.0,
-        "Обе забьют — нет": 0.0,
-    }
-    for h, x in enumerate(ph):
-        for a, y in enumerate(pa):
-            q = x * y
-            if h > a:
-                p["Победа хозяев"] += q
-            elif h == a:
-                p["Ничья"] += q
-            else:
-                p["Победа гостей"] += q
-            if h + a >= 2:
-                p["ТБ 1.5"] += q
-            if h + a >= 3:
-                p["ТБ 2.5"] += q
-            if h + a >= 4:
-                p["ТБ 3.5"] += q
-            if h > 0 and a > 0:
-                p["Обе забьют — да"] += q
-
-    p["Обе забьют — нет"] = 1.0 - p["Обе забьют — да"]
-    p["ТМ 1.5"] = 1.0 - p["ТБ 1.5"]
-    p["ТМ 2.5"] = 1.0 - p["ТБ 2.5"]
-    p["ТМ 3.5"] = 1.0 - p["ТБ 3.5"]
-    return p
-
-
-def _numeric_stat(stat_list, stat_name):
-    for item in stat_list or []:
-        if str(item.get("type", "")).strip().lower() == stat_name.lower():
-            value = item.get("value")
-            if value is None:
-                return None
-            try:
-                if isinstance(value, str):
-                    value = value.replace("%", "").strip()
-                return float(value)
-            except (TypeError, ValueError):
-                return None
-    return None
-
-
-def summary_form(df):
-    if df is None or df.empty:
-        return None
-    home = df[df.is_home == True]
-    away = df[df.is_home == False]
-    return {
-        "games": len(df),
-        "gf": float(df.gf.mean()),
-        "ga": float(df.ga.mean()),
-        "points": float(df.points.mean()),
-        "winrate": float((df.points == 3).mean()),
-        "home_gf": float(home.gf.mean()) if len(home) else float(df.gf.mean()),
-        "home_ga": float(home.ga.mean()) if len(home) else float(df.ga.mean()),
-        "away_gf": float(away.gf.mean()) if len(away) else float(df.gf.mean()),
-        "away_ga": float(away.ga.mean()) if len(away) else float(df.ga.mean()),
-        "home_n": len(home),
-        "away_n": len(away),
-    }
-
-
-FEATURES = [
-    "h_gf",
-    "h_ga",
-    "h_pts",
-    "h_win",
-    "a_gf",
-    "a_ga",
-    "a_pts",
-    "a_win",
-    "h_home_gf",
-    "h_home_ga",
-    "a_away_gf",
-    "a_away_ga",
-    "goal_diff_form",
-]
-
-
-def feature_row(h, a):
-    return [
-        h["gf"],
-        h["ga"],
-        h["points"],
-        h["winrate"],
-        a["gf"],
-        a["ga"],
-        a["points"],
-        a["winrate"],
-        h["home_gf"],
-        h["home_ga"],
-        a["away_gf"],
-        a["away_ga"],
-        (h["gf"] - h["ga"]) - (a["gf"] - a["ga"]),
-    ]
-
-
-def make_training(fixtures, min_prior=3):
-    histories = {}
-    X, y, yh, ya = [], [], [], []
-    games = sorted(fixtures, key=lambda z: z.get("fixture", {}).get("date", ""))
-    groups = {}
-    for item in games:
-        day = item.get("fixture", {}).get("date", "")[:10]
-        groups.setdefault(day, []).append(item)
-
-    for _, day_games in groups.items():
-        additions = []
-        for item in day_games:
-            f = item.get("fixture", {})
-            t = item.get("teams", {})
-            g = item.get("goals", {})
-            if f.get("status", {}).get("short") not in ("FT", "AET", "PEN"):
-                continue
-            hs, aw = t.get("home", {}), t.get("away", {})
-            hid, aid = hs.get("id"), aw.get("id")
-            gh, ga = g.get("home"), g.get("away")
-            if not hid or not aid or gh is None or ga is None:
-                continue
-            hh = histories.get(hid, [])
-            ah = histories.get(aid, [])
-            if len(hh) >= min_prior and len(ah) >= min_prior:
-                X.append(feature_row(summary_form(pd.DataFrame(hh)), summary_form(pd.DataFrame(ah))))
-                y.append(0 if gh > ga else 1 if gh == ga else 2)
-                yh.append(gh)
-                ya.append(ga)
-            additions.append((hid, aid, gh, ga))
-
-        for hid, aid, gh, ga in additions:
-            for team_id, is_home, gf, against in ((hid, True, gh, ga), (aid, False, ga, gh)):
-                histories.setdefault(team_id, []).append(
-                    {
-                        "is_home": is_home,
-                        "gf": gf,
-                        "ga": against,
-                        "points": 3 if gf > against else 1 if gf == against else 0,
-                    }
-                )
-
-    return (
-        np.asarray(X, dtype=float),
-        np.asarray(y, dtype=int),
-        np.asarray(yh, dtype=float),
-        np.asarray(ya, dtype=float),
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_upcoming_fixtures(league_id: int, season: int, date_from: str, date_to: str, api_key: str) -> list:
+    data = api_get(
+        "fixtures",
+        (
+            ("league", league_id),
+            ("season", season),
+            ("from", date_from),
+            ("to", date_to),
+        ),
+        api_key,
     )
+    fixtures = []
+    for item in data.get("response", []):
+        fx = item.get("fixture", {})
+        lg = item.get("league", {})
+        teams = item.get("teams", {})
+        status_short = fx.get("status", {}).get("short", "")
+        if status_short in ("NS", "TBD", "1H", "HT", "2H"):
+            fixtures.append(
+                {
+                    "fixture_id": int(fx["id"]),
+                    "date": fx.get("date", "")[:16].replace("T", " "),
+                    "league_id": int(lg.get("id", league_id)),
+                    "league_name": lg.get("name", ""),
+                    "country": lg.get("country", ""),
+                    "home_id": int(teams["home"]["id"]),
+                    "home_name": teams["home"]["name"],
+                    "away_id": int(teams["away"]["id"]),
+                    "away_name": teams["away"]["name"],
+                }
+            )
+    return fixtures
 
 
-def train_league(league, season, years_count, key):
-    league_data, league_err = api("/leagues", {"id": int(league)}, key)
-    if league_err:
-        return None, f"Не удалось проверить сезоны лиги {league}: {league_err}"
-    rows = league_data["items"]
-    if not rows:
-        return None, f"API не нашёл лигу с ID {league}."
-
-    available = []
-    for row in rows:
-        for item in row.get("seasons", []):
-            val = item.get("year") if isinstance(item, dict) else item
-            if str(val).isdigit():
-                available.append(int(val))
-
-    candidates = sorted(set(v for v in available if v <= int(season)), reverse=True)
-    if not candidates:
-        candidates = list(range(int(season), int(season) - 8, -1))
-
-    all_fixtures, loaded, errors = [], [], []
-    for yr in candidates[: min(len(candidates), int(years_count) + 4)]:
-        data, err = api("/fixtures", {"league": int(league), "season": int(yr)}, key)
-        if err:
-            errors.append(f"{yr}: {err}")
-            continue
-        loaded.append(yr)
-        all_fixtures.extend(data["items"])
-        if len(loaded) >= int(years_count):
-            break
-
-    unique = {}
-    for item in all_fixtures:
-        fid = item.get("fixture", {}).get("id")
-        if fid is not None:
-            unique[str(fid)] = item
-
-    if not unique:
-        return None, "Не удалось получить доступные исторические сезоны. " + " | ".join(errors[-4:])
-
-    X, y, yh, ya = make_training(list(unique.values()))
-    if len(y) < 60:
-        return None, (
-            f"После объединения сезонов {loaded} получено {len(y)} пригодных примеров; нужно минимум 60. "
-            "Увеличь глубину истории или выбери более крупную лигу. "
-            + ("Ошибки API: " + " | ".join(errors[-3:]) if errors else "")
-        )
-
-    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-    from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, log_loss
-
-    split = max(1, int(len(y) * 0.8))
-    if len(y) - split < 10:
-        split = len(y) - 10
-
-    clf = RandomForestClassifier(
-        n_estimators=450,
-        max_depth=8,
-        min_samples_leaf=4,
-        class_weight="balanced_subsample",
-        random_state=42,
-        n_jobs=-1,
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_season_completed_fixtures(league_id: int, season: int, api_key: str) -> list:
+    data = api_get(
+        "fixtures",
+        (
+            ("league", league_id),
+            ("season", season),
+            ("status", "FT"),
+        ),
+        api_key,
     )
-    clf.fit(X[:split], y[:split])
-    pred = clf.predict(X[split:])
-    proba = clf.predict_proba(X[split:])
-
-    aligned = np.zeros((len(pred), 3))
-    for i, c in enumerate(clf.classes_):
-        aligned[:, int(c)] = proba[:, i]
-
-    ytest = y[split:]
-    acc = float(accuracy_score(ytest, pred))
-    bal = float(balanced_accuracy_score(ytest, pred))
-    macro = float(f1_score(ytest, pred, average="macro", zero_division=0))
-    ll = float(log_loss(ytest, aligned, labels=[0, 1, 2]))
-
-    majority = int(np.bincount(y[:split], minlength=3).argmax())
-    baseline_acc = float(np.mean(ytest == majority))
-    freq = np.bincount(y[:split], minlength=3).astype(float) + 1.0
-    baseline_probs = freq / freq.sum()
-    baseline_ll = float(log_loss(ytest, np.tile(baseline_probs, (len(ytest), 1)), labels=[0, 1, 2]))
-    brier = float(np.mean(np.sum((aligned - np.eye(3)[ytest]) ** 2, axis=1)))
-
-    rh = RandomForestRegressor(n_estimators=350, max_depth=8, min_samples_leaf=4, random_state=43, n_jobs=-1)
-    ra = RandomForestRegressor(n_estimators=350, max_depth=8, min_samples_leaf=4, random_state=44, n_jobs=-1)
-    rh.fit(X[:split], yh[:split])
-    ra.fit(X[:split], ya[:split])
-
-    newest = max(loaded)
-    path = MODEL_DIR / f"league_{league}_{newest}_{len(loaded)}y.pkl"
-    pack = {
-        "clf": clf,
-        "rh": rh,
-        "ra": ra,
-        "features": FEATURES,
-        "league": int(league),
-        "season": newest,
-        "season_to": newest,
-        "seasons_used": loaded,
-        "samples": len(y),
-        "accuracy": acc,
-        "balanced_accuracy": bal,
-        "macro_f1": macro,
-        "logloss": ll,
-        "majority_accuracy": baseline_acc,
-        "majority_logloss": baseline_ll,
-        "brier": brier,
-        "test_size": len(ytest),
-        "train_size": split,
-    }
-    with open(path, "wb") as f:
-        pickle.dump(pack, f)
-
-    with db() as c:
-        c.execute(
-            "INSERT INTO model_runs(created_at,league,season,samples,accuracy,logloss,model_file) VALUES(?,?,?,?,?,?,?)",
-            (datetime.now(timezone.utc).isoformat(), league, newest, len(y), acc, ll, path.name),
-        )
-
-    return {
-        "path": path,
-        "samples": len(y),
-        "accuracy": acc,
-        "balanced_accuracy": bal,
-        "macro_f1": macro,
-        "logloss": ll,
-        "majority_accuracy": baseline_acc,
-        "majority_logloss": baseline_ll,
-        "brier": brier,
-        "test_size": len(ytest),
-        "seasons": loaded,
-        "skipped": errors,
-        "feature_importance": sorted(zip(FEATURES, clf.feature_importances_), key=lambda z: z[1], reverse=True),
-    }, None
-
-
-def load_model(league, season):
-    candidates = []
-    for path in MODEL_DIR.glob(f"league_{int(league)}_*.pkl"):
-        try:
-            with open(path, "rb") as f:
-                obj = pickle.load(f)
-            saved = int(obj.get("season_to", obj.get("season", 0)))
-            if saved <= int(season):
-                candidates.append((saved, obj))
-        except Exception:
-            continue
-    return sorted(candidates, key=lambda x: x[0], reverse=True)[0][1] if candidates else None
-
-
-def _league_season(league_id, key):
-    data, err = api("/leagues", {"id": int(league_id)}, key)
-    if err:
-        return None, err
-    if not data["items"]:
-        return None, "API не вернул сведения о лиге."
-
-    row = data["items"][0]
-    seasons = row.get("seasons", [])
-    today = date.today()
-
-    selected = next((x for x in seasons if isinstance(x, dict) and x.get("current")), None)
-    if selected is None:
-        active = []
-        for x in seasons:
-            try:
-                if date.fromisoformat(x.get("start", "1900-01-01")) <= today <= date.fromisoformat(x.get("end", "1900-01-01")):
-                    active.append(x)
-            except Exception:
-                pass
-        if active:
-            selected = active[-1]
-
-    if selected is None:
-        valid = [x for x in seasons if isinstance(x, dict) and str(x.get("year", "")).isdigit() and int(x["year"]) <= today.year]
-        if not valid:
-            return None, "Не удалось определить действующий сезон."
-        selected = max(valid, key=lambda x: int(x["year"]))
-
-    return {
-        "season": int(selected["year"]),
-        "coverage": selected.get("coverage", {}),
-        "name": row.get("league", {}).get("name", row.get("name", "")),
-    }, None
-
-
-def _fixture_date(item):
-    raw = item.get("fixture", {}).get("date", "")
-    try:
-        return datetime.fromisoformat(raw.replace("Z", "+00:00")).date()
-    except Exception:
-        return None
-
-
-def _fixture_state(item):
-    return item.get("fixture", {}).get("status", {}).get("short", "")
-
-
-MAIN_LEAGUES = [
-    {"id": 39, "name": "Англия · Премьер-лига", "flag": "🏴"},
-    {"id": 140, "name": "Испания · Ла Лига", "flag": "🇪🇸"},
-    {"id": 78, "name": "Германия · Бундеслига", "flag": "🇩🇪"},
-    {"id": 135, "name": "Италия · Серия А", "flag": "🇮🇹"},
-    {"id": 61, "name": "Франция · Лига 1", "flag": "🇫🇷"},
-    {"id": 94, "name": "Португалия · Примейра", "flag": "🇵🇹"},
-    {"id": 88, "name": "Нидерланды · Эредивизи", "flag": "🇳🇱"},
-    {"id": 2, "name": "Лига чемпионов УЕФА", "flag": "🏆"},
-    {"id": 3, "name": "Лига Европы УЕФА", "flag": "🌍"},
-    {"id": 71, "name": "Бразилия · Серия А", "flag": "🇧🇷"},
-    {"id": 253, "name": "США · МЛС", "flag": "🇺🇸"},
-]
-
-
-def team_history_from_season(fixtures, team_id, before_date, n=10):
     rows = []
-    for item in fixtures:
-        day = _fixture_date(item)
-        if day is None or day >= before_date or _fixture_state(item) not in ("FT", "AET", "PEN"):
-            continue
+    for item in data.get("response", []):
+        fx = item.get("fixture", {})
         teams = item.get("teams", {})
         goals = item.get("goals", {})
-        home, away = teams.get("home", {}), teams.get("away", {})
-        gh, ga = goals.get("home"), goals.get("away")
-        if gh is None or ga is None:
+        if goals.get("home") is None or goals.get("away") is None:
             continue
-        if int(home.get("id", -1)) == int(team_id):
-            gf, against, is_home, opponent = gh, ga, True, away.get("name")
-        elif int(away.get("id", -1)) == int(team_id):
-            gf, against, is_home, opponent = ga, gh, False, home.get("name")
-        else:
-            continue
+        hg = int(goals["home"])
+        ag = int(goals["away"])
+        outcome = 0 if hg > ag else (1 if hg == ag else 2)
         rows.append(
             {
-                "date": day.isoformat(),
-                "is_home": is_home,
-                "gf": gf,
-                "ga": against,
-                "points": 3 if gf > against else 1 if gf == against else 0,
-                "opponent": opponent,
-                "fixture_id": item.get("fixture", {}).get("id"),
+                "fixture_id": int(fx["id"]),
+                "date": fx.get("date", "")[:10],
+                "home_id": int(teams["home"]["id"]),
+                "home_name": teams["home"]["name"],
+                "away_id": int(teams["away"]["id"]),
+                "away_name": teams["away"]["name"],
+                "home_goals": hg,
+                "away_goals": ag,
+                "outcome": outcome,
             }
         )
-    if not rows:
-        return pd.DataFrame(columns=["date", "is_home", "gf", "ga", "points", "opponent", "fixture_id"])
-    return pd.DataFrame(rows).sort_values("date").tail(int(n)).reset_index(drop=True)
+    return sorted(rows, key=lambda x: x["date"])
 
 
-def _detail_batches(fixture_ids, key, max_batches=8):
-    ids = sorted({int(x) for x in fixture_ids if x})
-    details, errors, calls = {}, [], 0
-    for i in range(0, min(len(ids), max_batches * 20), 20):
-        chunk = ids[i : i + 20]
-        data, err = api("/fixtures", {"ids": "-".join(map(str, chunk))}, key)
-        calls += 1
-        if err:
-            errors.append(err)
-            break
-        for item in data["items"]:
-            fid = item.get("fixture", {}).get("id")
-            if fid is not None:
-                details[int(fid)] = item
-    return details, errors, calls, len(ids)
-
-
-def _embedded_team_stats(detail, team_id):
-    for block in detail.get("statistics") or []:
-        if int(block.get("team", {}).get("id", -1)) == int(team_id):
-            stats = block.get("statistics", [])
-            return {
-                "corners": _numeric_stat(stats, "Corner Kicks"),
-                "yellow": _numeric_stat(stats, "Yellow Cards"),
-                "red": _numeric_stat(stats, "Red Cards"),
-                "xg": _numeric_stat(stats, "Expected Goals"),
-            }
-    return {}
-
-
-def advanced_team_form(history, team_id, details):
-    rows = []
-    for _, match in history.tail(5).iterrows():
-        detail = details.get(int(match["fixture_id"])) if pd.notna(match["fixture_id"]) else None
-        if not detail:
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_fixture_detailed_stats(fixture_id: int, api_key: str) -> dict:
+    data = api_get("fixtures/statistics", (("fixture", fixture_id),), api_key)
+    res = {}
+    for team_block in data.get("response", []):
+        tid = team_block.get("team", {}).get("id")
+        if not tid:
             continue
-        own = _embedded_team_stats(detail, team_id)
-        teams = detail.get("teams", {})
-        opponent_id = next(
-            (teams.get(side, {}).get("id") for side in ("home", "away") if int(teams.get(side, {}).get("id", -1)) != int(team_id)),
-            None,
-        )
-        opp = _embedded_team_stats(detail, opponent_id) if opponent_id else {}
-        rows.append(
-            {
-                "corners_for": own.get("corners"),
-                "corners_against": opp.get("corners"),
-                "cards_for": own.get("yellow"),
-                "cards_against": opp.get("yellow"),
-                "xg_for": own.get("xg"),
-                "xg_against": opp.get("xg"),
-            }
-        )
-    return pd.DataFrame(rows)
+        stats_map = {}
+        for s in team_block.get("statistics", []):
+            stype = s.get("type")
+            val = s.get("value")
+            if isinstance(val, str):
+                val_clean = val.replace("%", "").strip()
+                try:
+                    val = float(val_clean)
+                except ValueError:
+                    val = None
+            stats_map[stype] = val
+        res[int(tid)] = stats_map
+    return res
 
 
-def _mean_valid(df, col, min_count=3):
-    if df is None or col not in df:
-        return None
-    values = pd.to_numeric(df[col], errors="coerce").dropna()
-    return float(values.mean()) if len(values) >= min_count else None
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_fixture_players(fixture_id: int, api_key: str) -> list:
+    data = api_get("fixtures/players", (("fixture", fixture_id),), api_key)
+    players_out = []
+    for team_block in data.get("response", []):
+        tname = team_block.get("team", {}).get("name", "")
+        for p in team_block.get("players", []):
+            pinfo = p.get("player", {})
+            pstats = p.get("statistics", [{}])[0]
+            games = pstats.get("games", {})
+            shots = pstats.get("shots", {})
+            goals = pstats.get("goals", {})
+            cards = pstats.get("cards", {})
+            minutes = games.get("minutes") or 0
+            if minutes > 0:
+                players_out.append(
+                    {
+                        "Команда": tname,
+                        "Игрок": pinfo.get("name", "—"),
+                        "Позиция": games.get("position", "—"),
+                        "Минуты": int(minutes),
+                        "Рейтинг": float(games["rating"]) if games.get("rating") else None,
+                        "Удары (в створ)": f"{shots.get('total') or 0} ({shots.get('on') or 0})",
+                        "Голы + Пас": f"{goals.get('total') or 0} + {goals.get('assists') or 0}",
+                        "ЖК": int(cards.get("yellow") or 0),
+                    }
+                )
+    return players_out
 
 
-def poisson_over_probability(mean, line, max_value=35):
-    if mean <= 0:
-        return 0.0
-    p0 = math.exp(-mean)
-    probs = [p0]
-    for k in range(1, max_value + 1):
-        probs.append(probs[-1] * mean / k)
-    threshold = int(math.floor(line)) + 1
-    return float(sum(probs[threshold:])) if threshold < len(probs) else 0.0
+# =====================================================================
+# 4. РАСЧЁТ ПРИЗНАКОВ, МОДЕЛЬ RANDOM FOREST И ПУАССОН
+# =====================================================================
+def compute_team_rolling_features(completed_matches: list, window: int = 6) -> dict:
+    team_history = {}
+    match_features = {}
 
-
-def project_auxiliary_markets(home_stats, away_stats):
-    result = {}
-    hc, hca = _mean_valid(home_stats, "corners_for"), _mean_valid(home_stats, "corners_against")
-    ac, aca = _mean_valid(away_stats, "corners_for"), _mean_valid(away_stats, "corners_against")
-    if None not in (hc, hca, ac, aca):
-        mu = (hc + aca) / 2 + (ac + hca) / 2
-        result["Угловые"] = {
-            "Среднее всего": mu,
-            "ТБ 7.5": poisson_over_probability(mu, 7.5) * 100,
-            "ТБ 8.5": poisson_over_probability(mu, 8.5) * 100,
-            "ТБ 9.5": poisson_over_probability(mu, 9.5) * 100,
+    def get_recent(tid: int):
+        hist = team_history.get(tid, [])
+        if not hist:
+            return None
+        sub = hist[-window:]
+        n = len(sub)
+        pts = sum(x["pts"] for x in sub) / n
+        gf = sum(x["gf"] for x in sub) / n
+        ga = sum(x["ga"] for x in sub) / n
+        win_rate = sum(1 for x in sub if x["pts"] == 3) / n
+        btts_rate = sum(1 for x in sub if x["gf"] > 0 and x["ga"] > 0) / n
+        over25_rate = sum(1 for x in sub if (x["gf"] + x["ga"]) > 2) / n
+        return {
+            "n": n,
+            "pts": pts,
+            "gf": gf,
+            "ga": ga,
+            "win_rate": win_rate,
+            "btts_rate": btts_rate,
+            "over25_rate": over25_rate,
+            "recent_ids": [x["fixture_id"] for x in sub],
         }
 
-    hy, hya = _mean_valid(home_stats, "cards_for"), _mean_valid(home_stats, "cards_against")
-    ay, aya = _mean_valid(away_stats, "cards_for"), _mean_valid(away_stats, "cards_against")
-    if None not in (hy, hya, ay, aya):
-        mu = (hy + aya) / 2 + (ay + hya) / 2
-        result["Жёлтые карточки"] = {
-            "Среднее всего": mu,
-            "ТБ 2.5": poisson_over_probability(mu, 2.5) * 100,
-            "ТБ 3.5": poisson_over_probability(mu, 3.5) * 100,
-            "ТБ 4.5": poisson_over_probability(mu, 4.5) * 100,
-        }
+    for m in completed_matches:
+        hid, aid = m["home_id"], m["away_id"]
+        h_feat = get_recent(hid)
+        a_feat = get_recent(aid)
+        if h_feat and a_feat and h_feat["n"] >= 3 and a_feat["n"] >= 3:
+            match_features[m["fixture_id"]] = [
+                h_feat["pts"],
+                a_feat["pts"],
+                h_feat["gf"],
+                h_feat["ga"],
+                a_feat["gf"],
+                a_feat["ga"],
+                h_feat["win_rate"],
+                a_feat["win_rate"],
+                h_feat["pts"] - a_feat["pts"],
+                (h_feat["gf"] + a_feat["ga"]) / 2.0,
+                (a_feat["gf"] + h_feat["ga"]) / 2.0,
+            ]
 
-    hxg, hxa = _mean_valid(home_stats, "xg_for"), _mean_valid(home_stats, "xg_against")
-    axg, axa = _mean_valid(away_stats, "xg_for"), _mean_valid(away_stats, "xg_against")
-    if None not in (hxg, hxa, axg, axa):
-        result["xG"] = {"Хозяева": (hxg + axa) / 2, "Гости": (axg + hxa) / 2}
+        hg, ag = m["home_goals"], m["away_goals"]
+        h_pts = 3 if hg > ag else (1 if hg == ag else 0)
+        a_pts = 3 if ag > hg else (1 if ag == hg else 0)
+        team_history.setdefault(hid, []).append(
+            {"fixture_id": m["fixture_id"], "pts": h_pts, "gf": hg, "ga": ag}
+        )
+        team_history.setdefault(aid, []).append(
+            {"fixture_id": m["fixture_id"], "pts": a_pts, "gf": ag, "ga": hg}
+        )
 
-    return result
+    latest_profiles = {tid: get_recent(tid) for tid in team_history}
+    return {"match_features": match_features, "latest_profiles": latest_profiles}
 
 
-def analyze_one_league_match(item, all_fixtures, league_id, season, details, threshold):
-    fixture = item.get("fixture", {})
-    teams = item.get("teams", {})
-    home, away = teams.get("home", {}), teams.get("away", {})
-    day = _fixture_date(item)
-    if day is None:
-        return {"error": "Не удалось прочитать дату матча."}
+def train_league_rf_model(completed_matches: list, match_features: dict):
+    X, y = [], []
+    for m in completed_matches:
+        fid = m["fixture_id"]
+        if fid in match_features:
+            X.append(match_features[fid])
+            y.append(m["outcome"])
 
-    hh = team_history_from_season(all_fixtures, home.get("id"), day, 10)
-    ah = team_history_from_season(all_fixtures, away.get("id"), day, 10)
-    label = f"{home.get('name')} — {away.get('name')}"
-    if len(hh) < 3 or len(ah) < 3:
-        return {"date": fixture.get("date", ""), "match": label, "error": f"Мало истории: {len(hh)}/{len(ah)} матчей."}
+    if len(X) < 40:
+        return None, {"samples": len(X), "accuracy": None, "log_loss": None}
 
-    hs = summary_form(hh)
-    ass = summary_form(ah)
-    features = np.array([feature_row(hs, ass)])
+    X_arr = np.array(X, dtype=float)
+    y_arr = np.array(y, dtype=int)
+    split_idx = int(len(X_arr) * 0.8)
+    X_train, X_val = X_arr[:split_idx], X_arr[split_idx:]
+    y_train, y_val = y_arr[:split_idx], y_arr[split_idx:]
 
-    trained = load_model(league_id, season)
-    if trained:
-        raw = trained["clf"].predict_proba(features)[0]
-        outcome = {0: 0.0, 1: 0.0, 2: 0.0}
-        for i, cl in enumerate(trained["clf"].classes_):
-            outcome[int(cl)] = float(raw[i])
-        lh = max(0.1, float(trained["rh"].predict(features)[0]))
-        la = max(0.1, float(trained["ra"].predict(features)[0]))
-        source = "ИИ"
-    else:
-        outcome = None
-        lh = max(0.15, (hs["home_gf"] + ass["away_ga"]) / 2)
-        la = max(0.15, (ass["away_gf"] + hs["home_ga"]) / 2)
-        source = "Форма"
+    clf = RandomForestClassifier(
+        n_estimators=250,
+        max_depth=6,
+        min_samples_leaf=5,
+        random_state=42,
+    )
+    clf.fit(X_train, y_train)
 
-    markets = poisson_probs(lh, la)
-    if outcome:
-        markets["Победа хозяев"], markets["Ничья"], markets["Победа гостей"] = outcome[0], outcome[1], outcome[2]
+    val_probs = clf.predict_proba(X_val)
+    val_preds = clf.predict(X_val)
+    acc = accuracy_score(y_val, val_preds) * 100.0
+    ll = log_loss(y_val, val_probs, labels=[0, 1, 2])
 
-    hstats = advanced_team_form(hh, home.get("id"), details)
-    astats = advanced_team_form(ah, away.get("id"), details)
-    aux = project_auxiliary_markets(hstats, astats)
+    # Финальное обучение на всей доступной выборке лиги
+    clf.fit(X_arr, y_arr)
+    return clf, {"samples": len(X_arr), "accuracy": round(acc, 1), "log_loss": round(ll, 3)}
 
-    selected_markets = []
-    for m, p in markets.items():
-        if p * 100 >= threshold:
-            selected_markets.append(f"{m} ({p * 100:.1f}%)")
+
+def collect_deep_team_metrics(recent_fixture_ids: list, team_id: int, api_key: str) -> dict:
+    corners, yellows, xg_vals, shots_on = [], [], [], []
+    for fid in recent_fixture_ids[-4:]:
+        st_map = fetch_fixture_detailed_stats(fid, api_key)
+        t_stats = st_map.get(team_id)
+        if not t_stats:
+            continue
+        if t_stats.get("Corner Kicks") is not None:
+            corners.append(float(t_stats["Corner Kicks"]))
+        if t_stats.get("Yellow Cards") is not None:
+            yellows.append(float(t_stats["Yellow Cards"]))
+        if t_stats.get("expected_goals") is not None:
+            xg_vals.append(float(t_stats["expected_goals"]))
+        if t_stats.get("Shots on Goal") is not None:
+            shots_on.append(float(t_stats["Shots on Goal"]))
 
     return {
-        "date": fixture.get("date", ""),
-        "match": label,
-        "fixture_id": fixture.get("id"),
-        "home": home.get("name"),
-        "away": away.get("name"),
-        "markets": markets,
-        "lambda_home": lh,
-        "lambda_away": la,
-        "source": source,
-        "corners": aux.get("Угловые", {}).get("Среднее всего"),
-        "corners_over85": aux.get("Угловые", {}).get("ТБ 8.5"),
-        "cards": aux.get("Жёлтые карточки", {}).get("Среднее всего"),
-        "cards_over35": aux.get("Жёлтые карточки", {}).get("ТБ 3.5"),
-        "xg": aux.get("xG"),
-        "history_home": len(hh),
-        "history_away": len(ah),
-        "selected_markets": ", ".join(selected_markets) if selected_markets else "Нет",
+        "corners_avg": round(float(np.mean(corners)), 2) if corners else None,
+        "yellows_avg": round(float(np.mean(yellows)), 2) if yellows else None,
+        "xg_avg": round(float(np.mean(xg_vals)), 2) if xg_vals else None,
+        "shots_on_avg": round(float(np.mean(shots_on)), 2) if shots_on else None,
     }
 
 
-def scan_league(league, days_ahead, key, threshold):
-    with db() as con:
-        before = con.execute("SELECT COUNT(*) FROM api_log").fetchone()[0]
+def analyze_single_fixture(
+    fixture: dict,
+    profiles: dict,
+    rf_model,
+    api_key: str,
+    include_deep_stats: bool = True,
+) -> dict | None:
+    hid, aid = fixture["home_id"], fixture["away_id"]
+    hp = profiles.get(hid)
+    ap = profiles.get(aid)
+    if not hp or not ap or hp["n"] < 2 or ap["n"] < 2:
+        return None
 
-    meta, err = _league_season(league["id"], key)
-    if err:
-        return None, err
+    # Ожидаемые голы (Пуассон) с учётом домашнего фактора
+    lambda_home = max(0.25, ((hp["gf"] + ap["ga"]) / 2.0) * 1.10)
+    lambda_away = max(0.20, ((ap["gf"] + hp["ga"]) / 2.0) * 0.92)
 
-    season = meta["season"]
-    fixtures, err = api("/fixtures", {"league": int(league["id"]), "season": int(season)}, key)
-    if err:
-        return None, f"Не удалось загрузить календарь сезона {season}: {err}"
+    max_g = 7
+    prob_matrix = np.outer(
+        [poisson.pmf(i, lambda_home) for i in range(max_g)],
+        [poisson.pmf(j, lambda_away) for j in range(max_g)],
+    )
+    p_home_pois = float(np.tril(prob_matrix, -1).sum())
+    p_draw_pois = float(np.trace(prob_matrix))
+    p_away_pois = float(np.triu(prob_matrix, 1).sum())
 
-    all_items = fixtures["items"]
-    start = date.today()
-    end = start + timedelta(days=int(days_ahead))
-    upcoming = [
-        item
-        for item in all_items
-        if _fixture_date(item) and start <= _fixture_date(item) <= end and _fixture_state(item) in ("NS", "TBD")
-    ]
-
-    if not upcoming:
-        with db() as con:
-            after = con.execute("SELECT COUNT(*) FROM api_log").fetchone()[0]
-        return {
-            "league": league,
-            "season": season,
-            "fixtures": [],
-            "frame": pd.DataFrame(),
-            "predictions": [],
-            "api_calls": after - before,
-            "days": days_ahead,
-            "coverage": meta["coverage"],
-            "message": f"В ближайшие {days_ahead} дней нет предстоящих матчей.",
-        }, None
-
-    history_by_team, needed = {}, set()
-    for item in upcoming:
-        day = _fixture_date(item)
-        for side in ("home", "away"):
-            tid = item.get("teams", {}).get(side, {}).get("id")
-            if not tid:
-                continue
-            tid = int(tid)
-            hist = team_history_from_season(all_items, tid, day, 10)
-            history_by_team[tid] = hist
-            needed.update(hist.tail(5)["fixture_id"].dropna().astype(int).tolist())
-
-    details, detail_errors, _, _ = _detail_batches(needed, key, max_batches=8)
-    preds = [analyze_one_league_match(item, all_items, league["id"], season, details, threshold) for item in upcoming]
-
-    rows = []
-    for p in preds:
-        if p.get("error"):
-            rows.append({"Дата": p.get("date", "")[:16], "Матч": p.get("match", ""), "Состояние": p["error"]})
-            continue
-        m = p["markets"]
-        rows.append(
-            {
-                "Дата": p["date"][:16],
-                "Матч": p["match"],
-                "П1": m["Победа хозяев"] * 100,
-                "Х": m["Ничья"] * 100,
-                "П2": m["Победа гостей"] * 100,
-                "ТБ 2.5": m["ТБ 2.5"] * 100,
-                "ОЗ": m["Обе забьют — да"] * 100,
-                "Голы λ": f"{p['lambda_home']:.2f} : {p['lambda_away']:.2f}",
-                "Угловые ср.": p["corners"] if p["corners"] is not None else "нет данных",
-                "ТБ 8.5 угловых": p["corners_over85"] if p["corners_over85"] is not None else "нет данных",
-                "ЖК ср.": p["cards"] if p["cards"] is not None else "нет данных",
-                "ТБ 3.5 ЖК": p["cards_over35"] if p["cards_over35"] is not None else "нет данных",
-                "xG": (f"{p['xg']['Хозяева']:.2f} : {p['xg']['Гости']:.2f}") if p["xg"] else "нет данных",
-                "Лучшие рынки": p["selected_markets"],
-                "Метод": p["source"],
-            }
+    if rf_model is not None:
+        vec = np.array(
+            [
+                [
+                    hp["pts"],
+                    ap["pts"],
+                    hp["gf"],
+                    hp["ga"],
+                    ap["gf"],
+                    ap["ga"],
+                    hp["win_rate"],
+                    ap["win_rate"],
+                    hp["pts"] - ap["pts"],
+                    (hp["gf"] + ap["ga"]) / 2.0,
+                    (ap["gf"] + hp["ga"]) / 2.0,
+                ]
+            ],
+            dtype=float,
         )
+        rf_probs = rf_model.predict_proba(vec)[0]
+        p1 = (0.55 * float(rf_probs[0]) + 0.45 * p_home_pois) * 100.0
+        px = (0.55 * float(rf_probs[1]) + 0.45 * p_draw_pois) * 100.0
+        p2 = (0.55 * float(rf_probs[2]) + 0.45 * p_away_pois) * 100.0
+    else:
+        p1 = p_home_pois * 100.0
+        px = p_draw_pois * 100.0
+        p2 = p_away_pois * 100.0
 
-    with db() as con:
-        after = con.execute("SELECT COUNT(*) FROM api_log").fetchone()[0]
+    # Нормализация 1X2
+    total_1x2 = p1 + px + p2
+    p1, px, p2 = (p1 / total_1x2) * 100.0, (px / total_1x2) * 100.0, (p2 / total_1x2) * 100.0
+
+    # Тоталы и ОЗ на базе распределения Пуассона
+    p_under_25 = sum(
+        prob_matrix[i, j] for i in range(max_g) for j in range(max_g) if (i + j) <= 2
+    ) * 100.0
+    p_over_25 = max(0.0, 100.0 - p_under_25)
+
+    p_under_15 = sum(
+        prob_matrix[i, j] for i in range(max_g) for j in range(max_g) if (i + j) <= 1
+    ) * 100.0
+    p_over_15 = max(0.0, 100.0 - p_under_15)
+
+    p_btts_yes = sum(
+        prob_matrix[i, j] for i in range(1, max_g) for j in range(1, max_g)
+    ) * 100.0
+
+    # Углублённая статистика (угловые, ЖК, xG) только по реальным данным API
+    corners_exp = None
+    p_corners_over_85 = None
+    yellows_exp = None
+    p_yellows_over_35 = None
+    xg_summary = "н/д"
+
+    if include_deep_stats:
+        h_deep = collect_deep_team_metrics(hp["recent_ids"], hid, api_key)
+        a_deep = collect_deep_team_metrics(ap["recent_ids"], aid, api_key)
+        if h_deep["corners_avg"] is not None and a_deep["corners_avg"] is not None:
+            corners_exp = round(h_deep["corners_avg"] + a_deep["corners_avg"], 1)
+            p_corners_over_85 = round((1.0 - poisson.cdf(8, corners_exp)) * 100.0, 1)
+        if h_deep["yellows_avg"] is not None and a_deep["yellows_avg"] is not None:
+            yellows_exp = round(h_deep["yellows_avg"] + a_deep["yellows_avg"], 1)
+            p_yellows_over_35 = round((1.0 - poisson.cdf(3, yellows_exp)) * 100.0, 1)
+        if h_deep["xg_avg"] is not None and a_deep["xg_avg"] is not None:
+            xg_summary = f"{h_deep['xg_avg']} / {a_deep['xg_avg']}"
+
+    # Определение лучшего исхода матча
+    candidates = [
+        ("П1", round(p1, 1)),
+        ("Х", round(px, 1)),
+        ("П2", round(p2, 1)),
+        ("1Х", round(p1 + px, 1)),
+        ("Х2", round(px + p2, 1)),
+        ("ТБ 1.5", round(p_over_15, 1)),
+        ("ТБ 2.5", round(p_over_25, 1)),
+        ("ТМ 2.5", round(p_under_25, 1)),
+        ("ОЗ — Да", round(p_btts_yes, 1)),
+    ]
+    if p_corners_over_85 is not None:
+        candidates.append(("Угловые ТБ 8.5", p_corners_over_85))
+    if p_yellows_over_35 is not None:
+        candidates.append(("ЖК ТБ 3.5", p_yellows_over_35))
+
+    best_pick, best_prob = max(candidates, key=lambda x: x[1])
 
     return {
-        "league": league,
-        "season": season,
-        "fixtures": upcoming,
-        "frame": pd.DataFrame(rows),
-        "predictions": preds,
-        "detail_errors": detail_errors,
-        "api_calls": max(0, after - before),
-        "days": days_ahead,
-        "coverage": meta["coverage"],
-        "message": None,
-    }, None
+        "fixture_id": fixture["fixture_id"],
+        "Дата": fixture["date"],
+        "Лига": fixture["league_name"],
+        "Матч": f"{fixture['home_name']} — {fixture['away_name']}",
+        "home_name": fixture["home_name"],
+        "away_name": fixture["away_name"],
+        "home_recent_ids": hp["recent_ids"],
+        "away_recent_ids": ap["recent_ids"],
+        "П1 %": round(p1, 1),
+        "Х %": round(px, 1),
+        "П2 %": round(p2, 1),
+        "1Х %": round(p1 + px, 1),
+        "Х2 %": round(px + p2, 1),
+        "ТБ 1.5 %": round(p_over_15, 1),
+        "ТБ 2.5 %": round(p_over_25, 1),
+        "ОЗ Да %": round(p_btts_yes, 1),
+        "Угловые (ожид.)": corners_exp if corners_exp is not None else "н/д",
+        "Угл. ТБ 8.5 %": p_corners_over_85 if p_corners_over_85 is not None else np.nan,
+        "ЖК (ожид.)": yellows_exp if yellows_exp is not None else "н/д",
+        "ЖК ТБ 3.5 %": p_yellows_over_35 if p_yellows_over_35 is not None else np.nan,
+        "xG (Хоз/Гост)": xg_summary,
+        "Лучший исход": best_pick,
+        "Макс. вер. %": best_prob,
+    }
+    # =====================================================================
+# 5. ВИЗУАЛИЗАЦИЯ И ПОДСВЕТКА ВЕРОЯТНОСТЕЙ >= 70%
+# =====================================================================
+def highlight_high_probabilities(val):
+    try:
+        if isinstance(val, (int, float)) and not np.isnan(val) and float(val) >= 70.0:
+            return "background-color: #14532d; color: #bbf7d0; font-weight: bold;"
+    except Exception:
+        pass
+    return ""
 
 
-def style_df(df, green_threshold=70.0):
-    pc = ["П1", "Х", "П2", "ТБ 2.5", "ОЗ", "ТБ 8.5 угловых", "ТБ 3.5 ЖК"]
-    format_dict = {col: "{:.1f}" for col in df.columns if col in pc}
-    for col in df.columns:
-        if col not in pc and col not in ["Дата", "Матч", "Голы λ", "xG", "Метод", "Лучшие рынки", "Состояние"]:
-            format_dict[col] = "{:.1f}"
+def render_predictions_table(results: list, key_prefix: str):
+    if not results:
+        st.info("Нет матчей с достаточной историей команд для расчёта прогнозов за выбранный период.")
+        return
 
-    s = df.style.format(format_dict, na_rep="—")
+    df_display = pd.DataFrame(results).sort_values(by="Макс. вер. %", ascending=False).reset_index(drop=True)
 
-    def color_green(val):
-        if isinstance(val, (int, float)) and val >= green_threshold:
-            return "background-color: #c8f7c5; color: #000"
-        return ""
+    prob_cols = [
+        "П1 %",
+        "Х %",
+        "П2 %",
+        "1Х %",
+        "Х2 %",
+        "ТБ 1.5 %",
+        "ТБ 2.5 %",
+        "ОЗ Да %",
+        "Угл. ТБ 8.5 %",
+        "ЖК ТБ 3.5 %",
+        "Макс. вер. %",
+    ]
+    visible_cols = [
+        "Дата",
+        "Лига",
+        "Матч",
+        "Лучший исход",
+        "Макс. вер. %",
+        "П1 %",
+        "Х %",
+        "П2 %",
+        "1Х %",
+        "Х2 %",
+        "ТБ 1.5 %",
+        "ТБ 2.5 %",
+        "ОЗ Да %",
+        "Угловые (ожид.)",
+        "Угл. ТБ 8.5 %",
+        "ЖК (ожид.)",
+        "ЖК ТБ 3.5 %",
+        "xG (Хоз/Гост)",
+    ]
 
-    return s.map(color_green, subset=[c for c in pc if c in df.columns])
+    styled = (
+        df_display[visible_cols]
+        .style.map(highlight_high_probabilities, subset=prob_cols)
+        .format(
+            {col: "{:.1f}" for col in prob_cols},
+            na_rep="н/д",
+        )
+    )
+    st.dataframe(styled, use_container_width=True, hide_index=True)
+
+    high_conf = [r for r in results if r["Макс. вер. %"] >= 70.0]
+    if high_conf:
+        st.success(f"Найдено уверенных прогнозов (вероятность ≥ 70%): **{len(high_conf)}**")
+        if st.button("💾 Сохранить прогнозы ≥ 70% в журнал", key=f"save_high_{key_prefix}"):
+            for item in high_conf:
+                save_prediction_to_db(
+                    item["Дата"],
+                    item["Лига"],
+                    item["home_name"],
+                    item["away_name"],
+                    "Автоотбор ≥ 70%",
+                    item["Лучший исход"],
+                    item["Макс. вер. %"],
+                )
+            st.toast("Прогнозы сохранены в базу данных!", icon="✅")
 
 
-# ---------- ИНТЕРФЕЙС ----------
-key = get_key()
+def run_league_pipeline(
+    league_id: int,
+    league_name: str,
+    season: int,
+    date_from: str,
+    date_to: str,
+    api_key: str,
+    include_deep_stats: bool,
+):
+    with st.status(f"Анализ лиги «{league_name}»...", expanded=True) as status:
+        st.write("1/4 Загрузка предстоящих матчей...")
+        upcoming = fetch_upcoming_fixtures(league_id, season, date_from, date_to, api_key)
+        if not upcoming:
+            status.update(label="Предстоящих матчей за выбранный период не найдено", state="complete")
+            st.warning(f"В лиге «{league_name}» с {date_from} по {date_to} нет запланированных матчей.")
+            return
 
-st.title("🎯 ОХОТНИК ЗА ПРОГНОЗАМИ")
-st.caption("Ин
+        st.write(f"2/4 Найдено матчей: {len(upcoming)}. Загрузка истории сезона {season}...")
+        completed = fetch_season_completed_fixtures(league_id, season, api_key)
+        if len(completed) < 15:
+            prev_completed = fetch_season_completed_fixtures(league_id, season - 1, api_key)
+            completed = prev_completed + completed
+
+        st.write(f"3/4 Обучение модели Random Forest и расчёт формы ({len(completed)} сыгранных матчей)...")
+        feat_bundle = compute_team_rolling_features(completed, window=6)
+        rf_model, metrics = train_league_rf_model(completed, feat_bundle["match_features"])
+
+        st.write("4/4 Расчёт вероятностей по рынкам (1X2, голы, ОЗ, угловые, ЖК, xG)...")
+        results = []
+        progress_bar = st.progress(0.0)
+        for idx, fx in enumerate(upcoming):
+            res = analyze_single_fixture(
+                fx,
+                feat_bundle["latest_profiles"],
+                rf_model,
+                api_key,
+                include_deep_stats=include_deep_stats,
+            )
+            if res:
+                results.append(res)
+            progress_bar.progress((idx + 1) / len(upcoming))
+
+        st.session_state["last_analysis_results"] = results
+        st.session_state["last_analysis_meta"] = {
+            "league_name": league_name,
+            "metrics": metrics,
+            "total_upcoming": len(upcoming),
+        }
+        status.update(label=f"Готово! Проанализировано матчей: {len(results)}", state="complete")
+
+
+# =====================================================================
+# 6. ГЛАВНЫЙ ИНТЕРФЕЙС ПРИЛОЖЕНИЯ
+# =====================================================================
+def main():
+    init_db()
+
+    st.title("⚽ Охотник за прогнозами")
+    st.caption("Интеллектуальный анализ мирового футбола на базе реальной статистики API-Football Pro и машинного обучения")
+
+    # Боковая панель настроек
+    with st.sidebar:
+        st.header("⚙️ Настройки и доступ")
+        current_key = get_api_key()
+        api_key_entered = st.text_input(
+            "API-ключ API-Football",
+            value=current_key,
+            type="password",
+            key="api_key_input",
+            help="Подтягивается автоматически из Secrets или вводится вручную.",
+        )
+
+        if api_key_entered:
+            if st.button("📡 Проверить тариф и лимит API"):
+                info = check_api_status(api_key_entered)
+                sub = info.get("subscription", {})
+                req = info.get("requests", {})
+                if sub:
+                    st.success(
+                        f"Тариф: **{sub.get('plan', '—')}** | "
+                        f"Активен: **{'Да' if sub.get('active') else 'Нет'}**\n\n"
+                        f"Запросов сегодня: **{req.get('current', 0)} / {req.get('limit_day', 0)}**"
+                    )
+                else:
+                    st.error("Не удалось получить статус подписки. Проверьте ключ.")
+        else:
+            st.warning("Введите API-ключ API-Football или добавьте API_FOOTBALL_KEY в Secrets.")
+
+        st.divider()
+        st.subheader("📅 Параметры поиска")
+        days_ahead = st.slider("Горизонт поиска матчей (дней)", min_value=1, max_value=14, value=4)
+        include_deep = st.checkbox(
+            "Глубокая статистика (угловые, ЖК, xG)",
+            value=True,
+            help="Загружает расширенную статистику последних матчей команд (расходует доп. запросы API).",
+        )
+        season_year = st.number_input(
+            "Базовый год сезона",
+            min_value=2022,
+            max_value=2027,
+            value=get_current_season_year(),
+            step=1,
+        )
+
+    date_from = datetime.utcnow().strftime("%Y-%m-%d")
+    date_to = (datetime.utcnow() + timedelta(days=int(days_ahead))).strftime("%Y-%m-%d")
+
+    tab_leagues, tab_single, tab_journal = st.tabs(
+        ["🏆 Лиги в одно нажатие", "🔍 Детальный разбор матча и игроков", "📒 Журнал прогнозов"]
+    )
+
+    # -----------------------------------------------------------------
+    # ВКЛАДКА 1: КРУПНЫЕ КНОПКИ ПОПУЛЯРНЫХ ЛИГ + ПОИСК ПО МИРУ
+    # -----------------------------------------------------------------
+    with tab_leagues:
+        st.subheader("Популярные турниры (анализ в одно нажатие)")
+        st.write(f"Период поиска: **{date_from}** — **{date_to}**. Вероятности **≥ 70%** автоматически выделяются зелёным цветом.")
+
+        cols_per_row = 3
+        for i in range(0, len(POPULAR_LEAGUES), cols_per_row):
+            row_cols = st.columns(cols_per_row)
+            for j, col in enumerate(row_cols):
+                if i + j < len(POPULAR_LEAGUES):
+                    lg = POPULAR_LEAGUES[i + j]
+                    with col:
+                        if st.button(lg["name"], key=f"btn_lg_{lg['id']}"):
+                            if not api_key_entered:
+                                st.error("Сначала укажите API-ключ в боковом меню.")
+                            else:
+                                run_league_pipeline(
+                                    league_id=lg["id"],
+                                    league_name=lg["name"],
+                                    season=int(season_year),
+                                    date_from=date_from,
+                                    date_to=date_to,
+                                    api_key=api_key_entered,
+                                    include_deep_stats=include_deep,
+                                )
+
+        st.divider()
+        st.subheader("🌐 Все лиги мира (поиск по любой стране)")
+        if api_key_entered:
+            all_leagues = fetch_all_leagues(api_key_entered)
+            if all_leagues:
+                league_labels = [item["label"] for item in all_leagues]
+                selected_label = st.selectbox(
+                    "Выберите любую лигу мира из списка:",
+                    options=league_labels,
+                    index=0,
+                    key="world_league_select",
+                )
+                selected_league_obj = next(x for x in all_leagues if x["label"] == selected_label)
+                if st.button("🚀 Запустить анализ выбранной мировой лиги", key="btn_world_league"):
+                    run_league_pipeline(
+                        league_id=selected_league_obj["id"],
+                        league_name=selected_league_obj["label"],
+                        season=selected_league_obj["season"],
+                        date_from=date_from,
+                        date_to=date_to,
+                        api_key=api_key_entered,
+                        include_deep_stats=include_deep,
+                    )
+        else:
+            st.info("Укажите API-ключ, чтобы загрузить полный каталог футбольных лиг мира.")
+
+        # Отображение результатов последнего массового анализа
+        if "last_analysis_results" in st.session_state:
+            st.divider()
+            meta = st.session_state.get("last_analysis_meta", {})
+            metrics = meta.get("metrics", {})
+            st.subheader(f"📊 Результаты анализа: {meta.get('league_name', '')}")
+
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Обучающая выборка (матчей)", metrics.get("samples", 0))
+            m2.metric(
+                "Точность модели на проверке",
+                f"{metrics['accuracy']}%" if metrics.get("accuracy") is not None else "Мало данных",
+            )
+            m3.metric(
+                "Log Loss модели",
+                str(metrics["log_loss"]) if metrics.get("log_loss") is not None else "н/д",
+            )
+
+            render_predictions_table(st.session_state["last_analysis_results"], key_prefix="main_results")
+
+    # -----------------------------------------------------------------
+    # ВКЛАДКА 2: САМОСТОЯТЕЛЬНЫЙ ВЫБОР МАТЧА И СТАТИСТИКА ИГРОКОВ
+    # -----------------------------------------------------------------
+    with tab_single:
+        st.subheader("Детальный разбор выбранного матча и форма игроков")
+        results_list = st.session_state.get("last_analysis_results", [])
+
+        if not results_list:
+            st.info("Сначала выберите любую лигу на первой вкладке, чтобы загрузить список предстоящих матчей.")
+        else:
+            # Передаём в selectbox исключительно строковые названия (без DataFrame!)
+            match_titles = [f"{r['Дата']} | {r['Матч']}" for r in results_list]
+            chosen_title = st.selectbox("Выберите матч для глубокого анализа:", options=match_titles, key="single_match_box")
+            chosen_idx = match_titles.index(chosen_title)
+            match_data = results_list[chosen_idx]
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Победа хозяев (П1)", f"{match_data['П1 %']}%")
+            c2.metric("Ничья (Х)", f"{match_data['Х %']}%")
+            c3.metric("Победа гостей (П2)", f"{match_data['П2 %']}%")
+            c4.metric("Лучший исход", f"{match_data['Лучший исход']} ({match_data['Макс. вер. %']}%)")
+
+            st.markdown("### Вероятности по всем рынкам")
+            markets_summary = [
+                {"Рынок": "Победа хозяев (П1)", "Вероятность %": match_data["П1 %"]},
+                {"Рынок": "Ничья (Х)", "Вероятность %": match_data["Х %"]},
+                {"Рынок": "Победа гостей (П2)", "Вероятность %": match_data["П2 %"]},
+                {"Рынок": "1Х (хозяева не проиграют)", "Вероятность %": match_data["1Х %"]},
+                {"Рынок": "Х2 (гости не проиграют)", "Вероятность %": match_data["Х2 %"]},
+                {"Рынок": "Тотал больше 1.5 голов", "Вероятность %": match_data["ТБ 1.5 %"]},
+                {"Рынок": "Тотал больше 2.5 голов", "Вероятность %": match_data["ТБ 2.5 %"]},
+                {"Рынок": "Обе забьют — Да", "Вероятность %": match_data["ОЗ Да %"]},
+            ]
+            if not pd.isna(match_data["Угл. ТБ 8.5 %"]):
+                markets_summary.append(
+                    {"Рынок": f"Угловые ТБ 8.5 (ожид. {match_data['Угловые (ожид.)']})", "Вероятность %": match_data["Угл. ТБ 8.5 %"]}
+                )
+            if not pd.isna(match_data["ЖК ТБ 3.5 %"]):
+                markets_summary.append(
+                    {"Рынок": f"Жёлтые карточки ТБ 3.5 (ожид. {match_data['ЖК (ожид.)']})", "Вероятность %": match_data["ЖК ТБ 3.5 %"]}
+                )
+
+            df_m = pd.DataFrame(markets_summary)
+            st.dataframe(
+                df_m.style.map(highlight_high_probabilities, subset=["Вероятность %"]).format({"Вероятность %": "{:.1f}%"}),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            st.markdown("### Индивидуальная статистика игроков (по последним сыгранным матчам команд)")
+            if api_key_entered and st.button("👟 Загрузить статистику игроков обеих команд", key="load_players_btn"):
+                players_rows = []
+                last_home_fx = match_data["home_recent_ids"][-1] if match_data["home_recent_ids"] else None
+                last_away_fx = match_data["away_recent_ids"][-1] if match_data["away_recent_ids"] else None
+
+                if last_home_fx:
+                    for p in fetch_fixture_players(last_home_fx, api_key_entered):
+                        if p["Команда"] == match_data["home_name"]:
+                            players_rows.append(p)
+                if last_away_fx:
+                    for p in fetch_fixture_players(last_away_fx, api_key_entered):
+                        if p["Команда"] == match_data["away_name"]:
+                            players_rows.append(p)
+
+                if players_rows:
+                    df_players = pd.DataFrame(players_rows).sort_values(
+                        by=["Команда", "Рейтинг"], ascending=[True, False], na_position="last"
+                    )
+                    st.dataframe(df_players, use_container_width=True, hide_index=True)
+                else:
+                    st.warning("API-Football не предоставил поимённую статистику игроков для последних матчей этих команд.")
+
+    # -----------------------------------------------------------------
+    # ВКЛАДКА 3: ЖУРНАЛ СОХРАНЁННЫХ ПРОГНОЗОВ
+    # -----------------------------------------------------------------
+    with tab_journal:
+        st.subheader("📒 Журнал сохранённых прогнозов")
+        df_log = load_predictions_from_db()
+        if df_log.empty:
+            st.info("Журнал пока пуст. Сохраняйте перспективные прогнозы с первой вкладки.")
+        else:
+            df_log_renamed = df_log.rename(
+                columns={
+                    "created_at": "Сохранено (UTC)",
+                    "match_date": "Дата матча",
+                    "league_name": "Лига",
+                    "home_team": "Хозяева",
+                    "away_team": "Гости",
+                    "market": "Режим",
+                    "pick": "Прогноз",
+                    "probability": "Вероятность %",
+                }
+            )
+            st.dataframe(
+                df_log_renamed.drop(columns=["id"]).style.map(
+                    highlight_high_probabilities, subset=["Вероятность %"]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+
+if __name__ == "__main__":
+    main()
